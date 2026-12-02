@@ -135,6 +135,10 @@
   .add-btn:disabled { opacity:.6; cursor:wait; }
   .acct-name { color:var(--blue2); font-size:12px; background:rgba(58,123,213,.12); padding:3px 10px; border-radius:6px; display:inline-block; }
 
+  .wait-wrap { border-color:rgba(245,158,11,.45); }
+  .wait-title { padding:12px 16px; font-size:13px; font-weight:600; color:#f5b759; border-bottom:1px solid rgba(245,158,11,.25); }
+  .wait-wrap tbody td { border-bottom-color:rgba(245,158,11,.15); }
+
   .net-ping {
     font-size:11px; padding:5px 10px; border-radius:16px; font-weight:600;
     border:1px solid var(--line); background:rgba(10,14,26,.7); white-space:nowrap;
@@ -190,6 +194,15 @@
     <option value="200">ROI ≥ 200%</option>
     <option value="300">ROI ≥ 300%</option>
   </select>
+  <select id="capSel" class="acct-select" title="持仓数量上限：超过则不自动加仓，转入下方待人工加仓">
+    <option value="0" selected>全部持仓</option>
+    <option value="50">≤ 50U</option>
+    <option value="100">≤ 100U</option>
+    <option value="200">≤ 200U</option>
+    <option value="500">≤ 500U</option>
+    <option value="1000">≤ 1000U</option>
+    <option value="3000">≤ 3000U</option>
+  </select>
   <div id="status">未加载。请先「设置账户」。</div>
   <span id="netStatus" class="net-ping net-unknown">检测中…</span>
   <span id="countdown" class="countdown" style="display:none">--<small>s</small></span>
@@ -206,6 +219,16 @@
       <th>账户</th><th>交易对名称</th><th>方向</th><th>持仓数量(USDT)</th><th>投资回报率</th><th>操作</th>
     </tr></thead>
     <tbody id="tbody"></tbody>
+  </table>
+</div>
+
+<div id="waitWrap" class="tbl-wrap wait-wrap" style="display:none;margin-top:14px">
+  <div class="wait-title">⏸ 待人工加仓（持仓超过所选上限，自动加仓已跳过）</div>
+  <table>
+    <thead><tr>
+      <th>账户</th><th>交易对名称</th><th>方向</th><th>持仓数量(USDT)</th><th>投资回报率</th><th>操作</th>
+    </tr></thead>
+    <tbody id="waitBody"></tbody>
   </table>
 </div>
 
@@ -234,6 +257,9 @@ const $net      = document.getElementById("netStatus");
 const $cd       = document.getElementById("countdown");
 const $autoBtn  = document.getElementById("btnAuto");
 const $roiSel   = document.getElementById("roiFilter");
+const $capSel   = document.getElementById("capSel");
+const $waitWrap = document.getElementById("waitWrap");
+const $waitBody = document.getElementById("waitBody");
 const $execLog  = document.getElementById("execLog");
 
 /* 执行记录：成功/失败各占一行（只保留最新 5 条） */
@@ -254,12 +280,19 @@ let ROI_MIN = (() => {
 })();
 function saveRoiMin(v){ ROI_MIN = v; try{ localStorage.setItem("roi_min_v1", String(v)); }catch(e){} }
 
+/* 持仓数量上限(USDT)：0 = 全部持仓，不限制；超过上限的仓位不参与自动加仓，转入下方待人工加仓 */
+let CAP_LIMIT = (() => {
+  const v = parseFloat(localStorage.getItem("roi_cap_v1") || "0");
+  return isNaN(v) ? 0 : v;
+})();
+function saveCap(v){ CAP_LIMIT = v; try{ localStorage.setItem("roi_cap_v1", String(v)); }catch(e){} }
+
 function esc(s){ return String(s == null ? "" : s)
   .replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;"); }
 const sleep = ms => new Promise(r=>setTimeout(r,ms));
 
-/* 5倍杠杆账户 ROI 等比换算：实际 7.5% = 正常 100% */
-const LEV5_SCALE = 100/7.5;
+/* 5倍杠杆账户 ROI 等比换算：实际 25% = 正常 100% */
+const LEV5_SCALE = 100/25;
 function scaleRoi(acct, roi){ return (acct && acct.is5x) ? roi*LEV5_SCALE : roi; }
 
 /* ============== SHA-256 / HMAC（纯 JS 兜底） ============== */
@@ -1042,6 +1075,8 @@ async function doRefresh(silent){
   if(!accounts.length){
     $status.textContent = "请先「设置账户」填写 API Key / Secret。";
     $tbody.innerHTML = '<tr><td colspan="6" class="empty"><div class="big">未配置账户</div>点「设置账户」添加</td></tr>';
+    $waitWrap.style.display = "none";
+    $waitBody.innerHTML = "";
     return;
   }
   if(!silent) $status.innerHTML = "正在加载 <span class='loading-dots'></span>";
@@ -1073,31 +1108,51 @@ async function doRefresh(silent){
       }
     }
     rows.sort((a,b)=>b.roi-a.roi);
-    if(!rows.length){
-      $tbody.innerHTML = '<tr><td colspan="6" class="empty"><div class="big">当前没有 ROI ≥ '+ROI_MIN+'% 的持仓</div>刷新后自动更新</td></tr>';
+    // 按持仓上限拆分：超过上限的不参与自动加仓，转入下方待人工加仓区
+    const eligible=[], waiting=[];
+    for(const r of rows){
+      const over = CAP_LIMIT > 0 && r.notional > CAP_LIMIT;
+      (over ? waiting : eligible).push(r);
+    }
+    const rowHtml = (r, wait)=>{
+      const sideCls = r.amt>0 ? "side-long":"side-short";
+      const sideTxt = r.amt>0 ? "多":"空";
+      const dir    = r.amt>0 ? "long":"short";
+      const btnTxt  = wait ? "人工加仓" : "加仓";
+      return '<tr>'+
+        '<td class="acct-name">'+esc(r.acctName)+(r.is5x?' <span style="font-size:10px;background:#7c3aed;color:#fff;padding:1px 5px;border-radius:4px;margin-left:4px">5x</span>':'')+'</td>'+
+        '<td class="sym">'+r.symbol+'</td>'+
+        '<td class="'+sideCls+'">'+sideTxt+'</td>'+
+        '<td class="num">'+fmtUsd(r.notional)+'</td>'+
+        '<td class="num roi-pos">'+fmtRoi(r.roi)+'</td>'+
+        '<td><button class="add-btn" data-add="'+r.acctIdx+'|'+r.symbol+'|'+dir+'">'+btnTxt+'</button></td>'+
+      '</tr>';
+    };
+    if(!eligible.length){
+      $tbody.innerHTML = '<tr><td colspan="6" class="empty"><div class="big">当前没有可自动加仓的持仓</div>刷新后自动更新</td></tr>';
     }else{
-      $tbody.innerHTML = rows.map(r=>{
-        const sideCls = r.amt>0 ? "side-long":"side-short";
-        const sideTxt = r.amt>0 ? "多":"空";
-        const dir    = r.amt>0 ? "long":"short";
-        return '<tr>'+
-          '<td class="acct-name">'+esc(r.acctName)+(r.is5x?' <span style="font-size:10px;background:#7c3aed;color:#fff;padding:1px 5px;border-radius:4px;margin-left:4px">5x</span>':'')+'</td>'+
-          '<td class="sym">'+r.symbol+'</td>'+
-          '<td class="'+sideCls+'">'+sideTxt+'</td>'+
-          '<td class="num">'+fmtUsd(r.notional)+'</td>'+
-          '<td class="num roi-pos">'+fmtRoi(r.roi)+'</td>'+
-          '<td><button class="add-btn" data-add="'+r.acctIdx+'|'+r.symbol+'|'+dir+'">加仓</button></td>'+
-        '</tr>';
-      }).join("");
+      $tbody.innerHTML = eligible.map(r=>rowHtml(r,false)).join("");
+    }
+    if(waiting.length){
+      $waitWrap.style.display = "";
+      $waitBody.innerHTML = waiting.map(r=>rowHtml(r,true)).join("");
+    }else{
+      $waitWrap.style.display = "none";
+      $waitBody.innerHTML = "";
     }
     if(!silent){
       const t = new Date().toLocaleTimeString("zh-CN",{hour12:false});
-      $status.textContent = "已加载 "+accounts.length+" 个账户 · "+rows.length+" 条 ROI≥"+ROI_MIN+"% 持仓 · 更新于 "+t;
+      let msg = "已加载 "+accounts.length+" 个账户 · "+eligible.length+" 条可自动加仓";
+      if(waiting.length) msg += " · "+waiting.length+" 条待人工加仓";
+      msg += " · 更新于 "+t;
+      $status.textContent = msg;
       if(errs.length) $status.innerHTML += " · <span style='color:#ef4444'>"+esc(errs.join("；"))+"</span>";
     }
   }catch(e){
     $status.textContent = "加载失败："+e.message;
     $tbody.innerHTML = '<tr><td colspan="6" class="empty"><div class="big">加载失败</div>'+esc(e.message)+'</td></tr>';
+    $waitWrap.style.display = "none";
+    $waitBody.innerHTML = "";
   }
 }
 
@@ -1223,16 +1278,21 @@ async function doAddPos(acctIdx, sym, dir){
   }
 }
 
-$tbody.addEventListener("click", async e=>{
-  const btn = e.target.closest("button[data-add]");
-  if(!btn || btn.disabled) return;
-  btn.disabled = true; btn.textContent = "加仓中…";
-  try{
-    const parts = btn.dataset.add.split("|");
-    await addPos(parseInt(parts[0],10), parts[1], parts[2]);
-  }catch(err){}
-  btn.disabled = false; btn.textContent = "加仓";
-});
+function bindAddClick(container){
+  container.addEventListener("click", async e=>{
+    const btn = e.target.closest("button[data-add]");
+    if(!btn || btn.disabled) return;
+    const restore = btn.textContent;
+    btn.disabled = true; btn.textContent = "加仓中…";
+    try{
+      const parts = btn.dataset.add.split("|");
+      await addPos(parseInt(parts[0],10), parts[1], parts[2]);
+    }catch(err){}
+    btn.disabled = false; btn.textContent = restore;
+  });
+}
+bindAddClick($tbody);
+bindAddClick($waitBody);
 
 /* ============== 密钥弹窗 ============== */
 function openKeysModal(){
@@ -1247,7 +1307,7 @@ function openKeysModal(){
       '<input data-f="name" placeholder="账户名" value="'+esc(k.name||("账户"+(i+1)))+'">'+
       '<input data-f="api_key" placeholder="API Key" spellcheck="false" autocomplete="off" value="'+esc(k.api_key||"")+'">'+
       secretCell(k.api_secret||"")+
-      '<label style="font-size:11px;color:var(--sub);text-align:center;cursor:pointer" title="勾选后ROI按7.5%=100%等比缩放"><input type="checkbox" data-f="is5x" '+(k.is5x?'checked':'')+' style="vertical-align:middle;cursor:pointer"> 5倍</label>'+
+      '<label style="font-size:11px;color:var(--sub);text-align:center;cursor:pointer" title="勾选后ROI按25%=100%等比缩放"><input type="checkbox" data-f="is5x" '+(k.is5x?'checked':'')+' style="vertical-align:middle;cursor:pointer"> 5倍</label>'+
       '<button class="del" title="删除该账户">✕</button>';
     keySecrets.set(row, k.api_secret||"");
     rows.appendChild(row);
@@ -1267,7 +1327,7 @@ document.getElementById("btnAddKey").addEventListener("click", ()=>{
     '<input data-f="name" placeholder="账户名" value="账户'+(rows.children.length+1)+'">'+
     '<input data-f="api_key" placeholder="API Key" spellcheck="false" autocomplete="off">'+
     secretCell("")+
-    '<label style="font-size:11px;color:var(--sub);text-align:center;cursor:pointer" title="勾选后ROI按7.5%=100%等比缩放"><input type="checkbox" data-f="is5x" style="vertical-align:middle;cursor:pointer"> 5倍</label>'+
+    '<label style="font-size:11px;color:var(--sub);text-align:center;cursor:pointer" title="勾选后ROI按25%=100%等比缩放"><input type="checkbox" data-f="is5x" style="vertical-align:middle;cursor:pointer"> 5倍</label>'+
     '<button class="del" title="删除该账户">✕</button>';
   keySecrets.set(row, "");
   rows.appendChild(row);
@@ -1466,6 +1526,8 @@ async function resumePendingSL(){
 /* ============== 启动 ============== */
 $roiSel.value = String(ROI_MIN);
 $roiSel.addEventListener("change", ()=>{ saveRoiMin(parseFloat($roiSel.value)); refresh(); });
+$capSel.value = String(CAP_LIMIT);
+$capSel.addEventListener("change", ()=>{ saveCap(parseFloat($capSel.value)||0); refresh(); });
 if(loadKeys().some(k=>k && k.api_key && k.api_secret)) refresh();
 resumePendingSL();
 
